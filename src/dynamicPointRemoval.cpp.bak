@@ -1,0 +1,988 @@
+#include "dynamicPointRemoval.h"
+#include <pcl/segmentation/sac_segmentation.h>
+#include <pcl/filters/extract_indices.h>
+#include <pcl/filters/voxel_grid.h>
+#include <pcl/segmentation/extract_clusters.h>
+#include <pcl/kdtree/kdtree.h>
+#include <pcl/common/centroid.h>
+#include <pcl/common/common.h>
+#include <algorithm>
+#include <cmath>
+
+// 构造函数 - 优化参数
+DynamicPointRemoval::DynamicPointRemoval() 
+    : groundThreshold(0.3), dbscanEps(0.3), dbscanMinPts(5), meanShiftBandwidth(0.3),
+      maxHistorySize_(10)
+{
+    initializePatchworkParams();
+}
+
+// 初始化Patchwork++参数
+void DynamicPointRemoval::initializePatchworkParams() {
+    // Patchwork++ 默认参数
+    sensor_height_ = 1.723;
+    num_iter_ = 3;
+    num_lpr_ = 20;
+    num_min_pts_ = 10;
+    th_seeds_ = 0.3;
+    th_dist_ = 0.125;
+    th_seeds_v_ = 0.25;
+    th_dist_v_ = 0.1;
+    max_range_ = 80.0;
+    min_range_ = 2.7;
+    uprightness_thr_ = 0.707;
+    adaptive_seed_selection_margin_ = -1.2;
+    
+    // 同心圆模型参数
+    num_zones_ = 4;
+    num_sectors_each_zone_ = {16, 32, 54, 32};
+    num_rings_each_zone_ = {2, 4, 4, 4};
+    elevation_thr_ = {0.0, 0.0, 0.0, 0.0};
+    flatness_thr_ = {0.0, 0.0, 0.0, 0.0};
+    
+    // 计算区域范围
+    double min_range_z2_ = (7 * min_range_ + max_range_) / 8.0;
+    double min_range_z3_ = (3 * min_range_ + max_range_) / 4.0;
+    double min_range_z4_ = (min_range_ + max_range_) / 2.0;
+    
+    min_ranges_ = {min_range_, min_range_z2_, min_range_z3_, min_range_z4_};
+    ring_sizes_ = {(min_range_z2_ - min_range_) / num_rings_each_zone_[0],
+                  (min_range_z3_ - min_range_z2_) / num_rings_each_zone_[1],
+                  (min_range_z4_ - min_range_z3_) / num_rings_each_zone_[2],
+                  (max_range_ - min_range_z4_) / num_rings_each_zone_[3]};
+    sector_sizes_ = {2 * M_PI / num_sectors_each_zone_[0], 2 * M_PI / num_sectors_each_zone_[1],
+                    2 * M_PI / num_sectors_each_zone_[2], 2 * M_PI / num_sectors_each_zone_[3]};
+    
+    // 初始化同心圆模型
+    for (int i = 0; i < num_zones_; i++) {
+        Zone z;
+        initialize_zone(z, num_sectors_each_zone_[i], num_rings_each_zone_[i]);
+        ConcentricZoneModel_.push_back(z);
+    }
+    
+    // 初始化地面法向量
+    ground_normal_ = Eigen::Vector3f(0, 0, 1);
+    
+    // 初始化自适应阈值存储
+    max_flatness_storage_ = 1000;
+    max_elevation_storage_ = 1000;
+    update_elevation_.resize(4);
+    update_flatness_.resize(4);
+}
+
+// 地面分割 - 使用RANSAC平面分割 (未使用 - 已被Patchwork++替代)
+/*
+void DynamicPointRemoval::segmentGroundAndNonGround(const pcl::PointCloud<pcl::PointXYZI>::Ptr& inputCloud,
+                                                   pcl::PointCloud<pcl::PointXYZI>::Ptr& groundCloud,
+                                                   pcl::PointCloud<pcl::PointXYZI>::Ptr& nonGroundCloud)
+{
+    groundCloud->clear();
+    nonGroundCloud->clear();
+
+    if (inputCloud->empty()) return;
+
+    // 使用RANSAC进行平面分割
+    pcl::SACSegmentation<pcl::PointXYZI> seg;
+    pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
+    pcl::ModelCoefficients::Ptr coefficients(new pcl::ModelCoefficients);
+
+    seg.setOptimizeCoefficients(true);
+    seg.setModelType(pcl::SACMODEL_PLANE);
+    seg.setMethodType(pcl::SAC_RANSAC);
+    seg.setMaxIterations(1000);
+    seg.setDistanceThreshold(groundThreshold);
+
+    seg.setInputCloud(inputCloud);
+    seg.segment(*inliers, *coefficients);
+
+    if (inliers->indices.empty()) {
+        // 如果没有找到平面，将所有点作为非地面点
+        *nonGroundCloud = *inputCloud;
+        return;
+    }
+
+    // 分离地面点和非地面点
+    pcl::ExtractIndices<pcl::PointXYZI> extract;
+    extract.setInputCloud(inputCloud);
+    extract.setIndices(inliers);
+    extract.setNegative(false);
+    extract.filter(*groundCloud);
+
+    extract.setNegative(true);
+    extract.filter(*nonGroundCloud);
+}
+*/
+
+// 使用Patchwork++进行地面分割
+void DynamicPointRemoval::segmentGroundAndNonGroundPatchwork(const pcl::PointCloud<pcl::PointXYZI>::Ptr& inputCloud,
+                                                            pcl::PointCloud<pcl::PointXYZI>::Ptr& groundCloud,
+                                                            pcl::PointCloud<pcl::PointXYZI>::Ptr& nonGroundCloud) {
+    groundCloud->clear();
+    nonGroundCloud->clear();
+    ground_bin_map_.clear();  // 清空之前的地面bin信息
+    
+    if (inputCloud->empty()) return;
+    
+    // 1. 清空同心圆模型
+    flush_patches(ConcentricZoneModel_);
+    
+    // 2. 将点云分配到同心圆模型
+    pc2czm(*inputCloud, ConcentricZoneModel_, *nonGroundCloud);
+    
+    // 3. 对每个区域进行地面分割
+    int concentric_idx = 0;
+    for (int zone_idx = 0; zone_idx < num_zones_; ++zone_idx) {
+        auto& zone = ConcentricZoneModel_[zone_idx];
+        
+        for (int ring_idx = 0; ring_idx < num_rings_each_zone_[zone_idx]; ++ring_idx) {
+            for (int sector_idx = 0; sector_idx < num_sectors_each_zone_[zone_idx]; ++sector_idx) {
+                
+                if (zone[ring_idx][sector_idx].points.size() < num_min_pts_) {
+                    *nonGroundCloud += zone[ring_idx][sector_idx];
+                    continue;
+                }
+                
+                // 按Z值排序
+                std::sort(zone[ring_idx][sector_idx].points.begin(), 
+                         zone[ring_idx][sector_idx].points.end(),
+                         [](const pcl::PointXYZI& a, const pcl::PointXYZI& b) {
+                             return a.z < b.z;
+                         });
+                
+                // 分段地面拟合
+                pcl::PointCloud<pcl::PointXYZI> regionwise_ground, regionwise_nonground;
+                extract_piecewiseground(zone_idx, zone[ring_idx][sector_idx], 
+                                      regionwise_ground, regionwise_nonground);
+                
+                // 计算地面平面参数
+                estimate_plane(regionwise_ground);
+                
+                // 地面判断条件
+                const double ground_uprightness = ground_normal_(2);
+                const double ground_elevation = pc_mean_(2, 0);
+                
+                // 计算地面平坦度（最小奇异值）
+                Eigen::Matrix3f cov;
+                pcl::computeMeanAndCovarianceMatrix(regionwise_ground, cov, pc_mean_);
+                Eigen::JacobiSVD<Eigen::MatrixXf> svd(cov, Eigen::ComputeFullU);
+                Eigen::VectorXf singular_values = svd.singularValues();
+                const double ground_flatness = singular_values.minCoeff();
+                
+                bool is_upright = ground_uprightness > uprightness_thr_;
+                bool is_not_elevated = ground_elevation < elevation_thr_[std::min(concentric_idx, 3)];
+                bool is_flat = ground_flatness < flatness_thr_[std::min(concentric_idx, 3)];
+                
+                // 收集数据用于自适应更新
+                int ring_idx_for_update = std::min(concentric_idx, 3);
+                if (is_upright && is_not_elevated) {
+                    update_elevation_[ring_idx_for_update].push_back(ground_elevation);
+                    update_flatness_[ring_idx_for_update].push_back(ground_flatness);
+                }
+                
+                // 根据条件分类
+                if (is_upright && (is_not_elevated || is_flat)) {
+                    // 保存地面bin信息
+                    GroundBinInfo bin_info;
+                    bin_info.zone_idx = zone_idx;
+                    bin_info.ring_idx = ring_idx;
+                    bin_info.sector_idx = sector_idx;
+                    
+                    // 计算bin中心点
+                    bin_info.bin_center = calculateBinCenter(zone_idx, ring_idx, sector_idx);
+                    bin_info.bin_center(2) = pc_mean_(2, 0);  // 使用实际地面高程
+                    
+                    // 保存地面特征
+                    bin_info.normal = ground_normal_;
+                    bin_info.elevation = pc_mean_(2, 0);
+                    bin_info.flatness = ground_flatness;
+                    bin_info.roughness = calculateGroundRoughness(regionwise_ground);
+                    bin_info.confidence = calculateBinConfidence(regionwise_ground, ground_flatness);
+                    
+                    // 保存几何特征
+                    bin_info.area = calculateBinArea(zone_idx, ring_idx, sector_idx);
+                    bin_info.point_count = regionwise_ground.size();
+                    bin_info.is_reliable = (bin_info.confidence > 0.7);
+                    bin_info.timestamp = ros::Time::now();
+                    
+                    // 添加到地图
+                    ground_bin_map_.push_back(bin_info);
+                    
+                    *groundCloud += regionwise_ground;
+                } else {
+                    *nonGroundCloud += regionwise_ground;
+                }
+                
+                *nonGroundCloud += regionwise_nonground;
+            }
+            concentric_idx++;
+        }
+    }
+    
+    // 更新自适应阈值
+    updateElevationThreshold();
+    updateFlatnessThreshold();
+}
+
+// 自适应DBSCAN聚类
+std::vector<pcl::PointCloud<pcl::PointXYZI>::Ptr> DynamicPointRemoval::adaptiveDBSCANClustering(
+    const pcl::PointCloud<pcl::PointXYZI>::Ptr& nonGroundCloud)
+{
+    std::vector<pcl::PointCloud<pcl::PointXYZI>::Ptr> clusters;
+    
+    if (nonGroundCloud->empty()) return clusters;
+
+    // 创建KD树用于搜索
+    pcl::search::KdTree<pcl::PointXYZI>::Ptr tree(new pcl::search::KdTree<pcl::PointXYZI>);
+    tree->setInputCloud(nonGroundCloud);
+
+    // 使用DBSCAN聚类
+    std::vector<pcl::PointIndices> clusterIndices;
+    pcl::EuclideanClusterExtraction<pcl::PointXYZI> ec;
+    ec.setClusterTolerance(dbscanEps);
+    ec.setMinClusterSize(dbscanMinPts);
+    ec.setMaxClusterSize(25000);
+    ec.setSearchMethod(tree);
+    ec.setInputCloud(nonGroundCloud);
+    ec.extract(clusterIndices);
+
+    // 提取聚类
+    for (const auto& indices : clusterIndices) {
+        pcl::PointCloud<pcl::PointXYZI>::Ptr cluster(new pcl::PointCloud<pcl::PointXYZI>);
+        for (int index : indices.indices) {
+            cluster->push_back(nonGroundCloud->points[index]);
+        }
+        clusters.push_back(cluster);
+    }
+
+    return clusters;
+}
+
+// Mean Shift优化 - 简化版本，减少计算量 (未使用 - DBSCAN聚类已足够)
+/*
+std::vector<pcl::PointCloud<pcl::PointXYZI>::Ptr> DynamicPointRemoval::meanShiftOptimization(
+    const std::vector<pcl::PointCloud<pcl::PointXYZI>::Ptr>& clusters)
+{
+    std::vector<pcl::PointCloud<pcl::PointXYZI>::Ptr> optimizedClusters;
+    
+    for (const auto& cluster : clusters) {
+        if (cluster->size() < 3) {
+            optimizedClusters.push_back(cluster);
+            continue;
+        }
+
+        // 对于小聚类，直接返回原聚类，减少计算
+        if (cluster->size() < 20) {
+            optimizedClusters.push_back(cluster);
+            continue;
+        }
+
+        // 计算聚类中心
+        Eigen::Vector4f centroid;
+        pcl::compute3DCentroid(*cluster, centroid);
+
+        // 简化的Mean Shift：只进行一次迭代
+        pcl::PointCloud<pcl::PointXYZI>::Ptr optimizedCluster(new pcl::PointCloud<pcl::PointXYZI>);
+        
+        for (const auto& point : cluster->points) {
+            pcl::PointXYZI optimizedPoint = point;
+            
+            // 计算到中心的距离
+            float distance = sqrt(pow(point.x - centroid[0], 2) + 
+                                pow(point.y - centroid[1], 2) + 
+                                pow(point.z - centroid[2], 2));
+            
+            // 如果距离大于带宽，向中心移动（只移动一次）
+            if (distance > meanShiftBandwidth) {
+                float factor = meanShiftBandwidth / distance;
+                optimizedPoint.x = centroid[0] + (point.x - centroid[0]) * factor;
+                optimizedPoint.y = centroid[1] + (point.y - centroid[1]) * factor;
+                optimizedPoint.z = centroid[2] + (point.z - centroid[2]) * factor;
+            }
+            
+            optimizedCluster->push_back(optimizedPoint);
+        }
+        
+        optimizedClusters.push_back(optimizedCluster);
+    }
+
+    return optimizedClusters;
+}
+*/
+
+// 移除动态聚类 - 主要针对行人 (未使用 - 已被removeDynamicClustersWithGroundNormal替代)
+/*
+void DynamicPointRemoval::removeDynamicClusters(std::vector<pcl::PointCloud<pcl::PointXYZI>::Ptr>& clusters)
+{
+    // 基于聚类大小和形状过滤动态聚类
+    auto it = clusters.begin();
+    while (it != clusters.end()) {
+        const auto& cluster = *it;
+        
+        // 过滤太小的聚类
+        if (cluster->size() < 3) {
+            it = clusters.erase(it);
+            continue;
+        }
+        
+        // 计算聚类的边界框
+        pcl::PointXYZI minPt, maxPt;
+        pcl::getMinMax3D(*cluster, minPt, maxPt);
+        
+        float width = maxPt.x - minPt.x;
+        float height = maxPt.y - minPt.y;
+        float depth = maxPt.z - minPt.z;
+        
+        // 过滤异常大的聚类（可能是车辆或建筑物）
+        if (width > 5.0 || height > 5.0 || depth > 5.0) {
+            it = clusters.erase(it);
+            continue;
+        }
+        
+        // 行人特征检测：高度1.2-2.2m，宽度0.2-1.0m，深度0.2-1.0m
+        bool isPersonSize = (height >= 1.2 && height <= 2.2) && 
+                           (width >= 0.2 && width <= 1.0) && 
+                           (depth >= 0.2 && depth <= 1.0);
+        
+        // 如果符合行人尺寸，标记为动态（移除）
+        if (isPersonSize) {
+            it = clusters.erase(it);
+            continue;
+        }
+        
+        ++it;
+    }
+}
+*/
+
+// Patchwork++ 核心方法实现
+
+// 初始化区域
+void DynamicPointRemoval::initialize_zone(Zone &z, int num_sectors, int num_rings) {
+    z.clear();
+    pcl::PointCloud<pcl::PointXYZI> cloud;
+    cloud.reserve(1000);
+    Ring ring;
+    for (int i = 0; i < num_sectors; i++) {
+        ring.emplace_back(cloud);
+    }
+    for (int j = 0; j < num_rings; j++) {
+        z.emplace_back(ring);
+    }
+}
+
+// 清空所有区域
+void DynamicPointRemoval::flush_patches(std::vector<Zone> &czm) {
+    for (int k = 0; k < num_zones_; k++) {
+        for (int i = 0; i < num_rings_each_zone_[k]; i++) {
+            for (int j = 0; j < num_sectors_each_zone_[k]; j++) {
+                if (!czm[k][i][j].points.empty()) czm[k][i][j].points.clear();
+            }
+        }
+    }
+}
+
+// 将点云分配到同心圆模型
+void DynamicPointRemoval::pc2czm(const pcl::PointCloud<pcl::PointXYZI> &src, 
+                                 std::vector<Zone> &czm, 
+                                 pcl::PointCloud<pcl::PointXYZI> &cloud_nonground) {
+    for (int i = 0; i < src.size(); i++) {
+        pcl::PointXYZI pt = src.points[i];
+        
+        double r = xy2radius(pt.x, pt.y);
+        if ((r <= max_range_) && (r > min_range_)) {
+            double theta = xy2theta(pt.x, pt.y);
+            
+            int zone_idx = 0;
+            if (r < min_ranges_[1]) zone_idx = 0;
+            else if (r < min_ranges_[2]) zone_idx = 1;
+            else if (r < min_ranges_[3]) zone_idx = 2;
+            else zone_idx = 3;
+            
+            int ring_idx = std::min(static_cast<int>(((r - min_ranges_[zone_idx]) / ring_sizes_[zone_idx])), 
+                                   num_rings_each_zone_[zone_idx] - 1);
+            int sector_idx = std::min(static_cast<int>((theta / sector_sizes_[zone_idx])), 
+                                     num_sectors_each_zone_[zone_idx] - 1);
+            
+            czm[zone_idx][ring_idx][sector_idx].points.emplace_back(pt);
+        } else {
+            cloud_nonground.push_back(pt);
+        }
+    }
+}
+
+// 提取初始种子点
+void DynamicPointRemoval::extract_initial_seeds(const int zone_idx, 
+                                               const pcl::PointCloud<pcl::PointXYZI> &p_sorted,
+                                               pcl::PointCloud<pcl::PointXYZI> &init_seeds) {
+    init_seeds.points.clear();
+    
+    double sum = 0;
+    int cnt = 0;
+    
+    int init_idx = 0;
+    if (zone_idx == 0) {
+        for (int i = 0; i < p_sorted.points.size(); i++) {
+            if (p_sorted.points[i].z < adaptive_seed_selection_margin_ * sensor_height_) {
+                ++init_idx;
+            } else {
+                break;
+            }
+        }
+    }
+    
+    // 计算平均高度值
+    for (int i = init_idx; i < p_sorted.points.size() && cnt < num_lpr_; i++) {
+        sum += p_sorted.points[i].z;
+        cnt++;
+    }
+    double lpr_height = cnt != 0 ? sum / cnt : 0;
+    
+    // 筛选种子点
+    for (int i = 0; i < p_sorted.points.size(); i++) {
+        if (p_sorted.points[i].z < lpr_height + th_seeds_) {
+            init_seeds.points.push_back(p_sorted.points[i]);
+        }
+    }
+}
+
+// 估计地面平面
+void DynamicPointRemoval::estimate_plane(const pcl::PointCloud<pcl::PointXYZI> &ground) {
+    if (ground.points.size() < 3) return;
+    
+    Eigen::Matrix3f cov;
+    pcl::computeMeanAndCovarianceMatrix(ground, cov, pc_mean_);
+    
+    // 奇异值分解
+    Eigen::JacobiSVD<Eigen::MatrixXf> svd(cov, Eigen::ComputeFullU);
+    Eigen::VectorXf singular_values = svd.singularValues();
+    
+    // 使用最小奇异值对应的向量作为法向量
+    ground_normal_ = (svd.matrixU().col(2));
+    
+    if (ground_normal_(2) < 0) {
+        for (int i = 0; i < 3; i++) ground_normal_(i) *= -1;
+    }
+    
+    // 计算平面参数d
+    Eigen::Vector3f seeds_mean = pc_mean_.head<3>();
+    d_ = -(ground_normal_.transpose() * seeds_mean)(0, 0);
+}
+
+// 分段地面拟合
+void DynamicPointRemoval::extract_piecewiseground(const int zone_idx, 
+                                                 const pcl::PointCloud<pcl::PointXYZI> &src,
+                                                 pcl::PointCloud<pcl::PointXYZI> &dst,
+                                                 pcl::PointCloud<pcl::PointXYZI> &non_ground_dst) {
+    dst.clear();
+    non_ground_dst.clear();
+    
+    if (src.points.empty()) return;
+    
+    pcl::PointCloud<pcl::PointXYZI> ground_pc;
+    
+    // 提取初始种子点
+    extract_initial_seeds(zone_idx, src, ground_pc);
+    estimate_plane(ground_pc);
+    
+    // 点云转换为矩阵
+    Eigen::MatrixXf points(src.points.size(), 3);
+    int j = 0;
+    for (const auto &p : src.points) {
+        points.row(j++) << p.x, p.y, p.z;
+    }
+    
+    // 迭代拟合
+    for (int i = 0; i < num_iter_; i++) {
+        ground_pc.clear();
+        
+        // 计算到平面的距离
+        Eigen::VectorXf result = points * ground_normal_;
+        
+        // 阈值过滤
+        for (int r = 0; r < result.rows(); r++) {
+            if (i < num_iter_ - 1) {
+                if (result[r] < th_dist_ - d_) {
+                    ground_pc.points.push_back(src[r]);
+                }
+            } else { // 最后一次迭代
+                if (result[r] < th_dist_ - d_) {
+                    dst.points.push_back(src[r]);
+                } else {
+                    non_ground_dst.points.push_back(src[r]);
+                }
+            }
+        }
+        
+        if (i < num_iter_ - 1) estimate_plane(ground_pc);
+        else estimate_plane(dst);
+    }
+}
+
+// 工具方法
+double DynamicPointRemoval::xy2theta(const double &x, const double &y) {
+    double angle = atan2(y, x);
+    return angle > 0 ? angle : 2 * M_PI + angle;
+}
+
+double DynamicPointRemoval::xy2radius(const double &x, const double &y) {
+    return sqrt(pow(x, 2) + pow(y, 2));
+}
+
+// 基于地面法向量的动态点移除
+void DynamicPointRemoval::removeDynamicClustersWithGroundNormal(std::vector<pcl::PointCloud<pcl::PointXYZI>::Ptr>& clusters) {
+    auto it = clusters.begin();
+    while (it != clusters.end()) {
+        const auto& cluster = *it;
+        
+        // 过滤太小的聚类
+        if (cluster->size() < 3) {
+            it = clusters.erase(it);
+            continue;
+        }
+        
+        // 综合判断是否为动态聚类
+        if (isClusterDynamic(cluster)) {
+            it = clusters.erase(it);
+            continue;
+        }
+        
+        ++it;
+    }
+}
+
+// 综合动态性判断
+bool DynamicPointRemoval::isClusterDynamic(const pcl::PointCloud<pcl::PointXYZI>::Ptr& cluster) {
+    GeometryCheckResult geometryResult = isClusterDynamicByNormal(cluster);
+
+    if (geometryResult.isLargeStatic)
+        return false;
+
+    if (!geometryResult.isDynamicCandidate)
+        return false;
+
+    // 初始阶段历史不足时依赖几何判断，避免误将动态物体写入历史
+    if (cloudHistory_.size() < 2)
+        return true;
+
+    bool dynamicByTemporal = isClusterDynamicByTemporal(cluster, geometryResult.isVehicleCandidate);
+
+    return geometryResult.isDynamicCandidate && dynamicByTemporal;
+}
+
+// 基于法向量的动态性判断（使用地面bin信息）
+DynamicPointRemoval::GeometryCheckResult DynamicPointRemoval::isClusterDynamicByNormal(const pcl::PointCloud<pcl::PointXYZI>::Ptr& cluster) {
+    GeometryCheckResult result;
+    if (cluster->size() < 3) return result;
+    
+    // 1. 找到最相关的地面bin
+    GroundBinInfo relevant_bin = findRelevantGroundBin(cluster);
+    
+    // 2. 计算聚类特征
+    pcl::PointXYZI minPt, maxPt;
+    pcl::getMinMax3D(*cluster, minPt, maxPt);
+    
+    float width = maxPt.x - minPt.x;
+    float height = maxPt.y - minPt.y;
+    float depth = maxPt.z - minPt.z;
+    
+    pcl::PointXYZI center = calculateClusterCenter(cluster);
+    
+    // 3. 根据地面bin信息调整检测参数
+    double detection_sensitivity = calculateDetectionSensitivity(relevant_bin);
+    
+    // 4. 尺寸特征判断（根据地面质量调整阈值）
+    bool isPersonSize = (height >= 1.0 * detection_sensitivity && height <= 2.5) && 
+                       (width >= 0.1 && width <= 1.2 * detection_sensitivity) && 
+                       (depth >= 0.1 && depth <= 1.2 * detection_sensitivity);
+    
+    bool isSmallObject = (width < 0.8 * detection_sensitivity && 
+                         height < 0.8 * detection_sensitivity && 
+                         depth < 0.8 * detection_sensitivity);
+    
+    // 5. 高度判断（使用局部地面高程）
+    double local_ground_height = relevant_bin.elevation;
+    bool isElevated = (center.z > local_ground_height + 0.1) && 
+                     (center.z < local_ground_height + 2.5);
+    
+    // 6. 法向量关系判断（使用局部地面法向量）
+    Eigen::Matrix3f cov;
+    Eigen::Vector4f centroid;
+    pcl::computeMeanAndCovarianceMatrix(*cluster, cov, centroid);
+    
+    Eigen::JacobiSVD<Eigen::MatrixXf> svd(cov, Eigen::ComputeFullU);
+    Eigen::Vector3f cluster_normal = svd.matrixU().col(2);
+    
+    // 使用相关bin的地面法向量
+    Eigen::Vector3f local_ground_normal = relevant_bin.normal;
+    double angle = std::acos(std::abs(cluster_normal.dot(local_ground_normal))) * 180.0 / M_PI;
+    
+    // 根据地面特征调整角度阈值
+    double angle_threshold = calculateAngleThreshold(relevant_bin);
+    bool isVerticalToGround = angle > angle_threshold;
+    
+    // 7. 地面粗糙度判断（新增）
+    bool isOnRoughGround = (relevant_bin.roughness > 0.05);
+    
+    // 8. 静态大物体过滤（墙体/建筑物等）
+    bool looksLikeWall = false;
+    if (height > 2.8f && (width > 1.5f || depth > 1.5f) && angle > 75.0f) {
+        looksLikeWall = true;
+    }
+
+    if (looksLikeWall) {
+        result.isLargeStatic = true;
+        result.isDynamicCandidate = false;
+        return result;
+    }
+
+    bool isLargeStaticObject = false;
+    if (height > 3.0f && (width > 3.0f || depth > 3.0f)) {
+        double bottom_z = minPt.z;
+        double ground_distance = std::abs(bottom_z - local_ground_height);
+        bool isTallVertical = (height > 3.0f) && isVerticalToGround && (ground_distance < 0.15);
+        double volume = std::max(width * height * depth, 1e-3f);
+        double point_density = static_cast<double>(cluster->size()) / volume;
+        bool isDense = point_density > 120.0;
+        isLargeStaticObject = isTallVertical && isDense;
+    }
+    result.isLargeStatic = isLargeStaticObject;
+
+    // 9. 综合判断
+    bool isVehicleSized =
+        (width  > 1.4f && width  < 3.5f) &&
+        (depth  > 2.5f && depth  < 7.5f) &&
+        (height < 2.6f);
+    bool vehicleTouchesGround = (minPt.z < local_ground_height + 0.25f);
+
+    result.center = center;
+
+    bool vehicleCandidate = isVehicleSized && vehicleTouchesGround && isElevated && !isLargeStaticObject;
+    bool humanCandidate = (isPersonSize || isSmallObject) && isElevated && isVerticalToGround && !isLargeStaticObject;
+
+    bool basic_dynamic = vehicleCandidate || humanCandidate;
+    
+    // 在粗糙地面上，降低动态判断的严格程度
+    if (isOnRoughGround) {
+        basic_dynamic = basic_dynamic || ((vehicleCandidate || ((isPersonSize || isSmallObject) && isElevated)) && !isLargeStaticObject);
+    }
+
+    result.isVehicleCandidate = vehicleCandidate;
+    result.isHumanCandidate = humanCandidate;
+    result.isDynamicCandidate = basic_dynamic;
+    return result;
+}
+
+// 基于时序一致性的动态性判断（KD树加速版本）
+bool DynamicPointRemoval::isClusterDynamicByTemporal(const pcl::PointCloud<pcl::PointXYZI>::Ptr& cluster,
+                                                     bool isVehicleCandidate) {
+    if (cloudHistory_.size() < 2) return false;
+    
+    pcl::PointXYZI currentCenter = calculateClusterCenter(cluster);
+    
+    // 在历史帧中搜索相似聚类
+    bool foundInHistory = false;
+    double minDistance = std::numeric_limits<double>::max();
+    
+    int historySize = static_cast<int>(cloudHistory_.size());
+
+    // 只检查最近的若干帧（减少计算量）
+    int framesToCheck = isVehicleCandidate ? std::min(2, historySize) : std::min(5, historySize);
+    bool isLargeCluster = cluster->size() > 100;
+    float searchRadius = isVehicleCandidate ? 0.4f : (isLargeCluster ? 2.0f : 0.5f);
+    int minMatches = isVehicleCandidate ? 2 : (isLargeCluster ? 5 : 1);
+    int startIdx = std::max(0, historySize - framesToCheck);
+    for (int i = startIdx; i < historySize - 1; ++i) {
+        if (cloudHistory_[i]->empty()) continue;
+        
+        // 使用KD树加速近邻搜索
+        pcl::KdTreeFLANN<pcl::PointXYZI> kdtree;
+        kdtree.setInputCloud(cloudHistory_[i]);
+        
+        std::vector<int> pointIdxRadiusSearch;
+        std::vector<float> pointRadiusSquaredDistance;
+        
+        // 半径搜索：O(log n) 复杂度
+        int radiusResult = kdtree.radiusSearch(currentCenter, searchRadius, 
+                               pointIdxRadiusSearch, pointRadiusSquaredDistance);
+        if (radiusResult >= minMatches) {
+            foundInHistory = true;
+            minDistance = std::sqrt(pointRadiusSquaredDistance[0]);
+            break;
+        }
+        
+        // 如果半径搜索失败，使用最近邻搜索获取最小距离
+        std::vector<int> pointIdxNKNSearch(1);
+        std::vector<float> pointNKNSquaredDistance(1);
+        if (kdtree.nearestKSearch(currentCenter, 1, pointIdxNKNSearch, pointNKNSquaredDistance) > 0) {
+            double dist = sqrt(pointNKNSquaredDistance[0]);
+            if (dist < minDistance) {
+                minDistance = dist;
+            }
+        }
+    }
+    
+    // 如果在历史帧中找不到相似位置的点，可能是动态的
+    float distanceThreshold = isVehicleCandidate ? 0.6f : 1.0f;
+    return !foundInHistory && minDistance > distanceThreshold;
+}
+
+// 计算聚类中心
+pcl::PointXYZI DynamicPointRemoval::calculateClusterCenter(const pcl::PointCloud<pcl::PointXYZI>::Ptr& cluster) {
+    pcl::PointXYZI center;
+    center.x = center.y = center.z = 0.0;
+    
+    for (const auto& point : cluster->points) {
+        center.x += point.x;
+        center.y += point.y;
+        center.z += point.z;
+    }
+    
+    center.x /= cluster->size();
+    center.y /= cluster->size();
+    center.z /= cluster->size();
+    
+    return center;
+}
+
+// 更新历史点云（带降采样）
+void DynamicPointRemoval::updateCloudHistory(const pcl::PointCloud<pcl::PointXYZI>::Ptr& cloud) {
+    if (cloud->empty()) return;
+    
+    // 降采样以减少内存使用
+    pcl::PointCloud<pcl::PointXYZI>::Ptr downsampled(new pcl::PointCloud<pcl::PointXYZI>);
+    
+    // 使用体素滤波降采样
+    pcl::VoxelGrid<pcl::PointXYZI> voxelFilter;
+    voxelFilter.setInputCloud(cloud);
+    voxelFilter.setLeafSize(0.2f, 0.2f, 0.2f);  // 20cm体素大小
+    voxelFilter.filter(*downsampled);
+    
+    // 添加到历史
+    cloudHistory_.push_back(downsampled);
+    
+    // 维护历史帧数量
+    if (cloudHistory_.size() > static_cast<size_t>(maxHistorySize_)) {
+        cloudHistory_.pop_front();
+    }
+}
+
+// 计算均值和标准差
+void DynamicPointRemoval::calcMeanStdev(const std::vector<double>& vec, double& mean, double& stdev) {
+    if (vec.size() <= 1) {
+        mean = 0;
+        stdev = 0;
+        return;
+    }
+    
+    mean = std::accumulate(vec.begin(), vec.end(), 0.0) / vec.size();
+    
+    stdev = 0;
+    for (size_t i = 0; i < vec.size(); i++) {
+        stdev += (vec[i] - mean) * (vec[i] - mean);
+    }
+    stdev /= (vec.size() - 1);
+    stdev = sqrt(stdev);
+}
+
+// 更新高程阈值
+void DynamicPointRemoval::updateElevationThreshold() {
+    for (int i = 0; i < 4; i++) {
+        if (update_elevation_[i].empty()) continue;
+        
+        double update_mean = 0.0, update_stdev = 0.0;
+        calcMeanStdev(update_elevation_[i], update_mean, update_stdev);
+        
+        if (i == 0) {
+            elevation_thr_[i] = update_mean + 3.0 * update_stdev;
+            sensor_height_ = -update_mean;  // 更新传感器高度
+        } else {
+            elevation_thr_[i] = update_mean + 2.0 * update_stdev;
+        }
+        
+        // 限制存储数量
+        int exceed_num = update_elevation_[i].size() - max_elevation_storage_;
+        if (exceed_num > 0) {
+            update_elevation_[i].erase(update_elevation_[i].begin(), 
+                                      update_elevation_[i].begin() + exceed_num);
+        }
+    }
+}
+
+// 更新平坦度阈值
+void DynamicPointRemoval::updateFlatnessThreshold() {
+    for (int i = 0; i < 4; i++) {
+        if (update_flatness_[i].empty()) continue;
+        if (update_flatness_[i].size() <= 1) continue;
+        
+        double update_mean = 0.0, update_stdev = 0.0;
+        calcMeanStdev(update_flatness_[i], update_mean, update_stdev);
+        flatness_thr_[i] = update_mean + update_stdev;
+        
+        // 限制存储数量
+        int exceed_num = update_flatness_[i].size() - max_flatness_storage_;
+        if (exceed_num > 0) {
+            update_flatness_[i].erase(update_flatness_[i].begin(), 
+                                     update_flatness_[i].begin() + exceed_num);
+        }
+    }
+}
+
+// 计算bin中心点
+Eigen::Vector3f DynamicPointRemoval::calculateBinCenter(int zone_idx, int ring_idx, int sector_idx) {
+    // 计算bin的几何中心
+    double r_min = min_ranges_[zone_idx] + ring_idx * ring_sizes_[zone_idx];
+    double r_max = min_ranges_[zone_idx] + (ring_idx + 1) * ring_sizes_[zone_idx];
+    double r_center = (r_min + r_max) / 2.0;
+    
+    double theta_min = sector_idx * sector_sizes_[zone_idx];
+    double theta_max = (sector_idx + 1) * sector_sizes_[zone_idx];
+    double theta_center = (theta_min + theta_max) / 2.0;
+    
+    Eigen::Vector3f center;
+    center.x() = r_center * cos(theta_center);
+    center.y() = r_center * sin(theta_center);
+    center.z() = 0.0;  // 将在后续更新为实际地面高程
+    
+    return center;
+}
+
+// 计算地面粗糙度
+double DynamicPointRemoval::calculateGroundRoughness(const pcl::PointCloud<pcl::PointXYZI>& ground_points) {
+    if (ground_points.size() < 3) return 0.0;
+    
+    // 计算点到拟合平面的平均距离
+    double total_distance = 0.0;
+    for (const auto& point : ground_points.points) {
+        Eigen::Vector3f p(point.x, point.y, point.z);
+        double distance = std::abs(ground_normal_.dot(p) + d_);
+        total_distance += distance;
+    }
+    
+    return total_distance / ground_points.size();
+}
+
+// 计算bin置信度
+double DynamicPointRemoval::calculateBinConfidence(const pcl::PointCloud<pcl::PointXYZI>& ground_points, double flatness) {
+    double point_score = std::min(1.0, ground_points.size() / 50.0);  // 点数评分
+    double flatness_score = std::max(0.0, 1.0 - flatness / 0.1);     // 平坦度评分
+    double roughness_score = std::max(0.0, 1.0 - calculateGroundRoughness(ground_points) / 0.05);
+    
+    return (point_score + flatness_score + roughness_score) / 3.0;
+}
+
+// 计算bin覆盖面积
+double DynamicPointRemoval::calculateBinArea(int zone_idx, int ring_idx, int sector_idx) {
+    double r_min = min_ranges_[zone_idx] + ring_idx * ring_sizes_[zone_idx];
+    double r_max = min_ranges_[zone_idx] + (ring_idx + 1) * ring_sizes_[zone_idx];
+    double sector_angle = sector_sizes_[zone_idx];
+    
+    // 扇形面积计算
+    double area = 0.5 * sector_angle * (r_max * r_max - r_min * r_min);
+    return area;
+}
+
+// 根据聚类位置找到最相关的地面bin
+DynamicPointRemoval::GroundBinInfo DynamicPointRemoval::findRelevantGroundBin(const pcl::PointCloud<pcl::PointXYZI>::Ptr& cluster) {
+    if (ground_bin_map_.empty()) {
+        // 返回安全的默认值
+        GroundBinInfo default_bin;
+        default_bin.zone_idx = 0;
+        default_bin.ring_idx = 0;
+        default_bin.sector_idx = 0;
+        default_bin.bin_center = Eigen::Vector3f(0, 0, 0);
+        default_bin.normal = Eigen::Vector3f(0, 0, 1);  // 默认垂直向上
+        default_bin.elevation = 0.0;
+        default_bin.flatness = 0.0;
+        default_bin.roughness = 0.0;
+        default_bin.confidence = 0.5;
+        default_bin.area = 1.0;
+        default_bin.point_count = 0;
+        default_bin.is_reliable = false;
+        default_bin.timestamp = ros::Time::now();
+        return default_bin;
+    }
+    
+    // 计算聚类中心
+    pcl::PointXYZI cluster_center = calculateClusterCenter(cluster);
+    Eigen::Vector3f center(cluster_center.x, cluster_center.y, cluster_center.z);
+    
+    double best_score = 0.0;
+    GroundBinInfo best_bin;
+    // 初始化为安全的默认值
+    best_bin.zone_idx = 0;
+    best_bin.ring_idx = 0;
+    best_bin.sector_idx = 0;
+    best_bin.bin_center = Eigen::Vector3f(0, 0, 0);
+    best_bin.normal = Eigen::Vector3f(0, 0, 1);
+    best_bin.elevation = 0.0;
+    best_bin.flatness = 0.0;
+    best_bin.roughness = 0.0;
+    best_bin.confidence = 0.5;
+    best_bin.area = 1.0;
+    best_bin.point_count = 0;
+    best_bin.is_reliable = false;
+    best_bin.timestamp = ros::Time::now();
+    
+    for (const auto& bin_info : ground_bin_map_) {
+        if (!bin_info.is_reliable) continue;
+        
+        // 计算距离
+        double distance = (center - bin_info.bin_center).norm();
+        
+        // 计算角度相关性（考虑传感器视角）
+        double angle_factor = 1.0;
+        if (distance > 0) {
+            Eigen::Vector3f direction = (center - bin_info.bin_center).normalized();
+            double angle = std::acos(std::abs(direction.dot(Eigen::Vector3f(0, 0, 1))));
+            angle_factor = std::cos(angle);  // 垂直方向权重更高
+        }
+        
+        // 综合评分：距离、置信度、角度相关性
+        double score = bin_info.confidence * angle_factor / (1.0 + distance * 0.1);
+        
+        if (score > best_score) {
+            best_score = score;
+            best_bin = bin_info;
+        }
+    }
+    
+    return best_bin;
+}
+
+// 计算检测敏感度
+double DynamicPointRemoval::calculateDetectionSensitivity(const GroundBinInfo& bin_info) {
+    double base_sensitivity = 1.0;
+    
+    // 根据地面平坦度调整
+    if (bin_info.flatness > 0.1) {
+        base_sensitivity *= 0.8;  // 粗糙地面降低敏感度
+    }
+    
+    // 根据地面置信度调整
+    base_sensitivity *= bin_info.confidence;
+    
+    // 根据地面粗糙度调整
+    if (bin_info.roughness > 0.05) {
+        base_sensitivity *= 0.85;  // 粗糙地面降低敏感度
+    }
+    
+    return std::max(0.3, std::min(1.0, base_sensitivity));
+}
+
+// 计算角度阈值
+double DynamicPointRemoval::calculateAngleThreshold(const GroundBinInfo& bin_info) {
+    double base_threshold = 60.0;
+    
+    // 根据地面平坦度调整
+    if (bin_info.flatness > 0.1) {
+        base_threshold = 50.0;  // 粗糙地面降低角度阈值
+    }
+    
+    // 根据地面法向量偏离程度调整
+    double vertical_component = std::abs(bin_info.normal(2));
+    if (vertical_component < 0.9) {  // 坡地
+        base_threshold = 45.0;  // 坡地降低角度阈值
+    }
+    
+    return base_threshold;
+}

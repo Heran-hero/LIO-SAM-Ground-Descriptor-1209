@@ -1,0 +1,62 @@
+<launch>
+    <!-- LIO-SAM KITTI数据集启动文件 -->
+    <!-- 基于CSDN博客文章配置：https://blog.csdn.net/weixin_47552638/article/details/129759500 -->
+    
+    <arg name="project" default="lio_sam"/>
+
+    <!-- 轨迹输出（TUM）配置：保存到主目录 guiji/trajectory.tum -->
+    <param name="$(arg project)/tum_enable" value="true" />
+    <param name="$(arg project)/tum_path" value="$(env HOME)/guiji/trajectory.tum" />
+    <param name="$(arg project)/tum_write_incremental" value="true" />
+    <param name="$(arg project)/tum_use_relative_time" value="true" />
+    <param name="$(arg project)/tum_time_offset" value="0.0" />
+    
+    <!-- 启用仿真时间以配合rosbag播放 -->
+    <param name="/use_sim_time" value="true" />
+    <env name="ROSCONSOLE_CONFIG_FILE" value="$(find lio_sam)/config/rosconsole.conf" />
+    <env name="ROSCONSOLE_FORMAT" value="[${severity}] [${time}]: ${message}" />
+    <env name="ROSCONSOLE_MIN_SEVERITY" value="INFO" />
+    
+    <!-- 加载KITTI专用参数配置 -->
+    <rosparam file="$(find lio_sam)/config/params_kitti.yaml" command="load" />
+    
+    <!-- 强制覆盖关键参数，确保KITTI配置生效 -->
+    <param name="$(arg project)/lidarMaxRange" value="1000.0" />
+    <param name="$(arg project)/odometrySurfLeafSize" value="0.4" />
+    <param name="$(arg project)/mappingCornerLeafSize" value="0.2" />
+    <param name="$(arg project)/mappingSurfLeafSize" value="0.4" />
+
+    <!-- LIO-SAM核心模块 -->
+    <include file="$(find lio_sam)/launch/include/module_loam.launch" />
+
+    <!-- 机器人状态发布器 -->
+    <include file="$(find lio_sam)/launch/include/module_robot_state_publisher.launch" />
+
+    <!-- 可视化模块 -->
+    <include file="$(find lio_sam)/launch/include/module_rviz.launch" />
+
+    <!-- KITTI坐标系配置说明 -->
+    <!-- 采用参考代码的简化做法：激光雷达和基座坐标系重合 -->
+    <!-- 坐标系关系通过URDF文件定义，无需额外的TF变换 -->
+
+    <!-- 参数说明 -->
+    <!-- 
+    KITTI数据集配置说明：
+    1. 话题配置：
+       - 点云话题: /points_raw
+       - IMU话题: /imu_raw
+    2. 坐标系：
+       - 激光雷达: base_link（与基座坐标系重合）
+       - 机器人基座: base_link
+       - 里程计: odom
+       - 地图: map
+    3. 传感器参数：
+       - 64线Velodyne HDL-64E
+       - 最大距离: 120米
+       - 水平分辨率: 1800
+    4. 坐标系简化：
+       - 采用参考代码做法，避免额外的TF变换
+       - 激光雷达和IMU共坐标系，简化计算
+    -->
+
+</launch>

@@ -1,0 +1,163 @@
+lio_sam:
+
+  # Topics - KITTI数据集话题配置
+  pointCloudTopic: "/points_raw"                # KITTI点云话题（bag内）
+  imuTopic: "/imu_raw"                          # IMU数据话题，您提供的配置
+  odomTopic: "odometry/imu"                     # IMU预积分里程计，保持不变
+  gpsTopic: "odometry/gpsz"                     # GPS话题，KITTI不使用GPS
+
+  # Frames - KITTI坐标系配置
+  lidarFrame: "base_link"                       # 激光雷达坐标系，您提供的配置
+  baselinkFrame: "base_link"                    # 标准基座坐标系
+  odometryFrame: "odom"                         # 里程计坐标系
+  mapFrame: "map"                               # 地图坐标系
+
+  # GPS Settings - KITTI不使用GPS
+  useImuHeadingInitialization: true            # 如果使用GPS数据，设置为"true"
+  useGpsElevation: false                        # 如果GPS高程不好，设置为"false"
+  gpsCovThreshold: 2.0                          # GPS协方差阈值
+  poseCovThreshold: 25.0                        # 位姿协方差阈值
+  
+  # Export settings
+  savePCD: true                                 # 启用PCD保存，您提供的配置
+  savePCDDirectory: "/lio_sam_kitti_ws/src/MY-LIO-SAM-main/LIO-SAM-master/slam_data/"  # 您提供的PCD保存目录
+
+  # Sensor Settings - KITTI Velodyne HDL-64E配置
+  sensor: velodyne                              # 传感器类型：Velodyne
+  N_SCAN: 64                                    # KITTI使用64线激光雷达
+  Horizon_SCAN: 1800                            # 水平分辨率
+  downsampleRate: 2                             # 下采样率，默认1，如果点太多可以下采样
+  lidarMinRange: 1.0                            # 最小距离
+  lidarMaxRange: 1000.0                         # 参考项目设置，增加点云范围
+  
+  # Velodyne HDL-64E 角度参数（基于参考配置）
+  has_ring: false                               # KITTI数据没有ring信息
+  ang_bottom: 24.8                              # 底部角度（度）- 参考配置使用正值
+  ang_res_y: 0.4253968                          # 垂直角度分辨率（度）- 参考配置的精确值
+
+  # IMU Settings - KITTI OXTS IMU参数（参考代码精确值）
+  imuAccNoise: 3.9939570888238808e-03           # 加速度噪声 - 参考代码精确值
+  imuGyrNoise: 1.5636343949698187e-03           # 陀螺仪噪声 - 参考代码精确值
+  imuAccBiasN: 6.4356659353532566e-05           # 加速度偏置噪声 - 参考代码精确值
+  imuGyrBiasN: 3.5640318696367613e-05           # 陀螺仪偏置噪声 - 参考代码精确值
+  imuGravity: 9.80511                           # 重力加速度 - 参考文档精确值
+  imuRPYWeight: 0.01                            # RPY权重 - 参考配置值
+
+  # Extrinsics: T_lb (lidar -> imu) - KITTI传感器外参（参考文档标准配置）
+  # KITTI数据集标准外参：激光雷达到IMU的变换（参考README.md KITTI部分）
+  extrinsicTrans: [8.086759e-01, -3.195559e-01, 7.997231e-01]  # 平移（参考文档负号版本）
+  extrinsicRot: [9.999976e-01, 7.553071e-04, -2.035826e-03,    # 旋转矩阵
+                 -7.854027e-04, 9.998898e-01, -1.482298e-02,
+                 2.024406e-03, 1.482454e-02, 9.998881e-01]
+  extrinsicRPY: [9.999976e-01, 7.553071e-04, -2.035826e-03,    # RPY
+                 -7.854027e-04, 9.998898e-01, -1.482298e-02,
+                 2.024406e-03, 1.482454e-02, 9.998881e-01]
+
+  # LOAM feature threshold - 特征提取阈值（参考代码标准值）
+  edgeThreshold: 1.0                            # 边缘特征阈值 - 参考代码标准值
+  surfThreshold: 0.1                            # 平面特征阈值 - 参考代码标准值
+  edgeFeatureMinValidNum: 10                    # 边缘特征最小有效点数 - 增加以提高特征质量
+  surfFeatureMinValidNum: 100                   # 平面特征最小有效点数 - 增加以提高特征质量
+
+  # voxel filter parameters - 体素滤波参数（优化精度）
+  odometrySurfLeafSize: 0.4                     # 里程计平面特征体素大小 - 减小以保留更多细节
+  mappingCornerLeafSize: 0.2                    # 建图边缘特征体素大小 - 减小以保留更多细节
+  mappingSurfLeafSize: 0.4                      # 建图平面特征体素大小 - 减小以保留更多细节
+
+  # robot motion constraint - 机器人运动约束
+  z_tollerance: 1000                            # Z轴容差（米）
+  rotation_tollerance: 1000                     # 旋转容差（弧度）
+
+  # CPU Params - CPU参数（基于参考配置）
+  numberOfCores: 4                              # 建图优化使用的CPU核心数
+  mappingProcessInterval: 0.15                  # 建图处理间隔（秒）- 参考代码标准值
+
+  # Surrounding map - 周围地图参数（基于参考配置）
+  surroundingkeyframeAddingDistThreshold: 1.0   # 关键帧添加距离阈值（米）- 参考配置值
+  surroundingkeyframeAddingAngleThreshold: 0.2  # 关键帧添加角度阈值（弧度）- 参考配置值
+  surroundingKeyframeDensity: 2.0               # 周围关键帧密度（米）- 参考配置值
+  surroundingKeyframeSearchRadius: 50.0         # 周围关键帧搜索半径（米）- 参考配置值
+
+  # Loop closure - 回环检测参数（优化后配置）
+  loopClosureEnableFlag: true                   # 启用回环检测
+  loopClosureFrequency: 2.0                     # 回环检测频率（Hz）- 提高频率以更频繁检测
+  surroundingKeyframeSize: 50                   # 子地图大小 - 参考配置值
+  historyKeyframeSearchRadius: 20.0             # 历史关键帧搜索半径（米）- 增大半径以找到更多候选帧
+  historyKeyframeSearchTimeDiff: 20.0           # 历史关键帧搜索时间差（秒）- 减小时间差以更早检测回环
+  historyKeyframeSearchNum: 25                  # 历史关键帧数量 - 参考配置值
+  historyKeyframeFitnessScore: 0.45             # ✅ 优化：ICP阈值（从0.5调整到0.45，在准确性和成功率间平衡）
+
+  # Visualization - 可视化参数
+  globalMapVisualizationSearchRadius: 1000.0    # 全局地图可视化搜索半径（米）
+  globalMapVisualizationPoseDensity: 10.0       # 全局地图可视化位姿密度（米）
+  globalMapVisualizationLeafSize: 1.0           # 全局地图可视化点云密度（米）
+
+# Navsat (convert GPS coordinates to Cartesian) - KITTI不使用GPS
+navsat:
+  frequency: 50
+  wait_for_datum: false
+  delay: 0.0
+  magnetic_declination_radians: 0
+  yaw_offset: 0
+  zero_altitude: true
+  broadcast_utm_transform: false
+  broadcast_utm_transform_as_parent_frame: false
+  publish_filtered_gps: false
+
+# EKF for Navsat - KITTI不使用GPS
+ekf_gps:
+  publish_tf: false
+  map_frame: map
+  odom_frame: odom
+  base_link_frame: base_link
+  world_frame: odom
+
+  frequency: 50
+  two_d_mode: false
+  sensor_timeout: 0.01
+  # -------------------------------------
+  # External IMU:
+  # -------------------------------------
+  imu0: imu_correct
+  imu0_config: [false, false, false,
+                true,  true,  true,
+                false, false, false,
+                false, false, true,
+                true,  true,  true]
+  imu0_differential: false
+  imu0_queue_size: 50 
+  imu0_remove_gravitational_acceleration: true
+  # -------------------------------------
+  # Odometry (From Navsat):
+  # -------------------------------------
+  odom0: odometry/gps
+  odom0_config: [true,  true,  true,
+                 false, false, false,
+                 false, false, false,
+                 false, false, false,
+                 false, false, false]
+  odom0_differential: false
+  odom0_queue_size: 10
+
+  #                            x     y     z     r     p     y   x_dot  y_dot  z_dot  r_dot p_dot y_dot x_ddot y_ddot z_ddot
+  process_noise_covariance: [  1.0,  0,    0,    0,    0,    0,    0,     0,     0,     0,    0,    0,    0,    0,      0,
+                               0,    1.0,  0,    0,    0,    0,    0,     0,     0,     0,    0,    0,    0,    0,      0,
+                               0,    0,    10.0, 0,    0,    0,    0,     0,     0,     0,    0,    0,    0,    0,      0,
+                               0,    0,    0,    0.03, 0,    0,    0,     0,     0,     0,    0,    0,    0,    0,      0,
+                               0,    0,    0,    0,    0.03, 0,    0,     0,     0,     0,    0,    0,    0,    0,      0,
+                               0,    0,    0,    0,    0,    0.1,  0,     0,     0,     0,    0,    0,    0,    0,      0,
+                               0,    0,    0,    0,    0,    0,    0.25,  0,     0,     0,    0,    0,    0,    0,      0,
+                               0,    0,    0,    0,    0,    0,    0,     0.25,  0,     0,    0,    0,    0,    0,      0,
+                               0,    0,    0,    0,    0,    0,    0,     0,     0.04,  0,    0,    0,    0,    0,      0,
+                               0,    0,    0,    0,    0,    0,    0,     0,     0,     0,    0.01, 0,    0,    0,      0,
+                               0,    0,    0,    0,    0,    0,    0,     0,     0,     0,    0.01, 0,    0,    0,      0,
+                               0,    0,    0,    0,    0,    0,    0,     0,     0,     0,    0,    0.5,  0.01,    0,      0,
+                               0,    0,    0,    0,    0,    0,    0,     0,     0,     0,    0,    0,    0,    0.01,   0,
+                               0,    0,    0,    0,    0,    0,    0,     0,     0,     0,    0,    0,    0,    0,      0.015]
+
+# TUM轨迹保存参数
+tum_enable: true
+tum_path: "/home/slam/guiji/trajectory.tum"
+tum_write_incremental: true
+tum_use_relative_time: true
+tum_time_offset: 0.0
